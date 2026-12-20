@@ -1,0 +1,22 @@
+workflows:
+  android-release:
+    name: FAHMAPP Android Release
+    max_build_duration: 60
+    environment:
+      flutter: stable
+      vars:
+        PACKAGE_NAME: "com.example.fahmapp"
+    scripts:
+      - name: Ensure Android project exists
+        script: |
+          if [ ! -f android/app/build.gradle ]; then
+            flutter create --org com.example --project-name fahmapp .
+          fi
+      - name: Get Flutter packages
+        script: flutter pub get
+      - name: Create local.properties
+        script: echo "flutter.sdk=$FLUTTER_ROOT" > android/local.properties
+      - name: Build Android release APK
+        script: flutter build apk --release
+    artifacts:
+      - build/**/outputs/**/*.apk
