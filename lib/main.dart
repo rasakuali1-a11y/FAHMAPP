@@ -1,7 +1,6 @@
-import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
-import 'package:flutter_blue_plus/flutter_blue_plus.dart';
+import 'package:http/http.dart' as http;
 
 void main() {
   runApp(const FahmApp());
@@ -34,118 +33,26 @@ class _FahmHomeScreenState extends State<FahmHomeScreen> {
   int roundId = 1;
   int yesCount = 0;
   int noCount = 0;
-  final TextEditingController controller = TextEditingController();
+  bool isSending = false;
+  String statusText = 'Hotspot: Pret';
 
-  // Bluetooth BLE (Client / Scan)
-  List<ScanResult> scanResults = [];
-  bool isScanning = false;
-  BluetoothDevice? connectedDevice;
-  BluetoothCharacteristic? voteCharacteristic;
-  String bleStatus = 'BLE: Deconnecte';
-  StreamSubscription<List<ScanResult>>? scanSub;
-  StreamSubscription<BluetoothConnectionState>? connSub;
+  final TextEditingController questionController = TextEditingController();
+  final TextEditingController hostIpController = TextEditingController(
+    text: '192.168.43.1',
+  );
 
   int get total => yesCount + noCount;
   double get yesPct => total == 0 ? 0 : (yesCount / total) * 100;
   double get noPct => total == 0 ? 0 : (noCount / total) * 100;
 
   @override
-  void initState() {
-    super.initState();
-    scanSub = FlutterBluePlus.scanResults.listen((results) {
-      if (!mounted) return;
-      setState(() => scanResults = results);
-    });
-  }
-
-  @override
   void dispose() {
-    scanSub?.cancel();
-    connSub?.cancel();
-    controller.dispose();
+    questionController.dispose();
+    hostIpController.dispose();
     super.dispose();
   }
 
-  Future<void> startBleScan() async {
-    setState(() {
-      isScanning = true;
-      bleStatus = 'BLE: Scan en cours...';
-    });
-    try {
-      await FlutterBluePlus.startScan(timeout: const Duration(seconds: 6));
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => bleStatus = 'BLE erreur scan: $e');
-    } finally {
-      if (mounted) {
-        setState(() {
-          isScanning = false;
-          if (connectedDevice == null) {
-            bleStatus = 'BLE: Choisis un appareil';
-          }
-        });
-      }
-    }
-  }
-
-  Future<void> connectToDevice(BluetoothDevice device) async {
-    setState(() => bleStatus = 'BLE: Connexion...');
-    try {
-      await FlutterBluePlus.stopScan();
-      await device.connect(timeout: const Duration(seconds: 10));
-      connSub?.cancel();
-      connSub = device.connectionState.listen((state) {
-        if (!mounted) return;
-        setState(() {
-          if (state == BluetoothConnectionState.disconnected) {
-            connectedDevice = null;
-            voteCharacteristic = null;
-            bleStatus = 'BLE: Deconnecte';
-          }
-        });
-      });
-
-      final services = await device.discoverServices();
-      BluetoothCharacteristic? writableChar;
-      for (final s in services) {
-        for (final c in s.characteristics) {
-          if (c.properties.write || c.properties.writeWithoutResponse) {
-            writableChar = c;
-            break;
-          }
-        }
-        if (writableChar != null) break;
-      }
-
-      if (!mounted) return;
-      setState(() {
-        connectedDevice = device;
-        voteCharacteristic = writableChar;
-        bleStatus = writableChar != null
-            ? 'BLE: Connecte a ${device.platformName.isEmpty ? device.remoteId.str : device.platformName}'
-            : 'BLE: Connecte (pas de characteristic write)';
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => bleStatus = 'BLE erreur connexion: $e');
-    }
-  }
-
-  Future<void> sendBleVote(bool understood) async {
-    final ch = voteCharacteristic;
-    if (ch == null) return;
-    final payload = 'R:$roundId|V:${understood ? 1 : 0}';
-    try {
-      await ch.write(utf8.encode(payload), withoutResponse: ch.properties.writeWithoutResponse);
-      if (!mounted) return;
-      setState(() => bleStatus = 'BLE envoye: $payload');
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => bleStatus = 'BLE erreur envoi: $e');
-    }
-  }
-
-  void vote(bool understood) {
+  Future<void> sendVote(bool understood) async {
     setState(() {
       if (understood) {
         yesCount++;
@@ -153,21 +60,60 @@ class _FahmHomeScreenState extends State<FahmHomeScreen> {
         noCount++;
       }
     });
-    if (role == 'student' && connectedDevice != null) {
-      sendBleVote(understood);
+
+    if (role != 'student') return;
+
+    final ip = hostIpController.text.trim();
+    if (ip.isEmpty) {
+      setState(() => statusText = 'Local فقط (دخّل IP ديال الأستاذ)');
+      return;
+    }
+
+    setState(() {
+      isSending = true;
+      statusText = 'Sending to $ip...';
+    });
+
+    try {
+      final uri = Uri.parse('http://$ip:8080/vote');
+      final res = await http
+          .post(
+            uri,
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'round': roundId,
+              'vote': understood ? 1 : 0,
+            }),
+          )
+          .timeout(const Duration(seconds: 4));
+
+      if (!mounted) return;
+      setState(() {
+        statusText = res.statusCode >= 200 && res.statusCode < 300
+            ? 'Sent (Round #$roundId)'
+            : 'HTTP ${res.statusCode}';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => statusText = 'No server response (check hotspot/IP)');
+    } finally {
+      if (mounted) {
+        setState(() => isSending = false);
+      }
     }
   }
 
   void resetPoll() {
     setState(() {
-      final text = controller.text.trim();
-      if (text.isNotEmpty) {
-        question = text;
-        controller.clear();
+      final nextQ = questionController.text.trim();
+      if (nextQ.isNotEmpty) {
+        question = nextQ;
+        questionController.clear();
       }
       roundId++;
       yesCount = 0;
       noCount = 0;
+      statusText = 'New round #$roundId';
     });
   }
 
@@ -192,22 +138,37 @@ class _FahmHomeScreenState extends State<FahmHomeScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Text(question, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+            Text(
+              question,
+              style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+            ),
             const SizedBox(height: 6),
-            Text('$bleStatus  |  Round #$roundId', style: const TextStyle(fontSize: 12)),
+            Text(
+              '$statusText  |  Round #$roundId',
+              style: const TextStyle(fontSize: 12),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: hostIpController,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(
+                labelText: 'Host Hotspot IP (ex: 192.168.43.1)',
+                border: OutlineInputBorder(),
+              ),
+            ),
             const SizedBox(height: 14),
             Row(
               children: [
                 Expanded(
                   child: ElevatedButton(
-                    onPressed: () => vote(true),
+                    onPressed: isSending ? null : () => sendVote(true),
                     child: Text('FAHMT ($yesCount)'),
                   ),
                 ),
                 const SizedBox(width: 10),
                 Expanded(
                   child: ElevatedButton(
-                    onPressed: () => vote(false),
+                    onPressed: isSending ? null : () => sendVote(false),
                     child: Text('MA FHEMTCH ($noCount)'),
                   ),
                 ),
@@ -216,51 +177,23 @@ class _FahmHomeScreenState extends State<FahmHomeScreen> {
             const SizedBox(height: 14),
             LinearProgressIndicator(value: total == 0 ? 0 : yesPct / 100),
             const SizedBox(height: 8),
-            Text('Compris: ${yesPct.toStringAsFixed(1)}% | Bloque: ${noPct.toStringAsFixed(1)}%'),
-            const SizedBox(height: 12),
-            Row(
-              children: [
-                OutlinedButton(
-                  onPressed: isScanning ? null : startBleScan,
-                  child: Text(isScanning ? 'Scanning...' : 'Scan BLE'),
-                ),
-                const SizedBox(width: 8),
-                if (connectedDevice != null)
-                  TextButton(
-                    onPressed: () async {
-                      await connectedDevice!.disconnect();
-                    },
-                    child: const Text('Disconnect'),
-                  ),
-              ],
+            Text(
+              'Compris: ${yesPct.toStringAsFixed(1)}% | Bloque: ${noPct.toStringAsFixed(1)}%',
             ),
-            if (scanResults.isNotEmpty && connectedDevice == null)
-              Expanded(
-                child: ListView.builder(
-                  itemCount: scanResults.length,
-                  itemBuilder: (context, index) {
-                    final r = scanResults[index];
-                    final name = r.device.platformName.isEmpty
-                        ? r.device.remoteId.str
-                        : r.device.platformName;
-                    return ListTile(
-                      dense: true,
-                      title: Text(name),
-                      subtitle: Text(r.device.remoteId.str),
-                      trailing: const Text('Connect'),
-                      onTap: () => connectToDevice(r.device),
-                    );
-                  },
-                ),
-              ),
             if (role == 'teacher') ...[
               const Spacer(),
               TextField(
-                controller: controller,
-                decoration: const InputDecoration(labelText: 'Nouvelle question'),
+                controller: questionController,
+                decoration: const InputDecoration(
+                  labelText: 'Nouvelle question',
+                  border: OutlineInputBorder(),
+                ),
               ),
               const SizedBox(height: 8),
-              OutlinedButton(onPressed: resetPoll, child: const Text('Reset')),
+              OutlinedButton(
+                onPressed: resetPoll,
+                child: const Text('Reset'),
+              ),
             ],
           ],
         ),
